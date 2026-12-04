@@ -57,18 +57,29 @@ fn detect_language_impl(filename: &str, _content: &str) -> String {
     }
 }
 
+/// Node type of every sectioning command (`\part` .. `\paragraph`). The heading is one
+/// entity whatever its level, so a level change (`\section` -> `\subsection`) matches the
+/// same node and surfaces as an update of its `heading_level` child (#8).
+const HEADING_NODE_TYPE: &str = "section";
+/// Leaf child of a heading that names its sectioning command, located at the command name.
+const HEADING_LEVEL_NODE_TYPE: &str = "heading_level";
+
+fn is_sectioning_command(name: &str) -> bool {
+    matches!(
+        name,
+        "part" | "chapter" | "section" | "subsection" | "subsubsection" | "paragraph"
+    )
+}
+
 /// Commands whose argument is projected into a typed node. The flag says whether the
 /// mandatory argument is a comma-separated list (one node per item).
 fn command_kind(name: &str) -> Option<(&'static str, bool)> {
+    if is_sectioning_command(name) {
+        return Some((HEADING_NODE_TYPE, false));
+    }
     Some(match name {
         "documentclass" => ("document_class", false),
         "usepackage" | "RequirePackage" => ("package", true),
-        "part" => ("part", false),
-        "chapter" => ("chapter", false),
-        "section" => ("section", false),
-        "subsection" => ("subsection", false),
-        "subsubsection" => ("subsubsection", false),
-        "paragraph" => ("paragraph_heading", false),
         "label" => ("label", true),
         "ref" | "autoref" | "eqref" => ("reference", true),
         "cite" | "citep" | "citet" => ("citation", true),
@@ -240,8 +251,13 @@ fn scan_line(doc: &mut Doc, line: &str, line_no: u32) {
                     return None;
                 }
                 emit_text(doc, line, text_start, i, line_no);
+                let command = Command {
+                    start: i,
+                    name: (name_start, j),
+                    heading: is_sectioning_command(name),
+                };
                 for value in values {
-                    emit_command_node(doc, line, line_no, node_type, value, &shape);
+                    emit_command_node(doc, line, line_no, node_type, value, &command, &shape);
                 }
                 Some(shape.after)
             }),
@@ -334,16 +350,38 @@ fn environment_arguments(doc: &mut Doc, line: &str, mut pos: usize, line_no: u32
     pos
 }
 
+/// Where a recognised command sits on its line.
+struct Command {
+    /// Byte column of the command's backslash.
+    start: usize,
+    /// Byte span of the command name (without the backslash).
+    name: Span,
+    /// A sectioning command: the node spans the whole command and carries its level.
+    heading: bool,
+}
+
 fn emit_command_node(
     doc: &mut Doc,
     line: &str,
     line_no: u32,
     node_type: &str,
     (col, label): (usize, &str),
+    command: &Command,
     shape: &CommandShape,
 ) {
     let id = doc.next_id();
     let mut children = Vec::new();
+    if command.heading {
+        let child_id = format!("{id}.{}", children.len());
+        children.push(node(
+            &child_id,
+            HEADING_LEVEL_NODE_TYPE,
+            &line[command.name.0..command.name.1],
+            line_no,
+            command.name.0 as u32,
+            &[],
+        ));
+    }
     if let Some(star_col) = shape.star {
         let child_id = format!("{id}.{}", children.len());
         children.push(node(
@@ -361,7 +399,14 @@ fn emit_command_node(
             children.push(node(&child_id, "option", opt, line_no, opt_col as u32, &[]));
         }
     }
-    doc.push(node(&id, node_type, label, line_no, col as u32, &children));
+    let mut built = node(&id, node_type, label, line_no, col as u32, &children);
+    if command.heading {
+        // The heading is the whole command, `\section*[short]{Title}`, so an edit to the
+        // command name, star or short title lies inside the node that reports it.
+        built.position.start_col = command.start as u32;
+        built.position.end_col = shape.after as u32;
+    }
+    doc.push(built);
 }
 
 fn emit_text(doc: &mut Doc, line: &str, start: usize, end: usize, line_no: u32) {
@@ -602,7 +647,6 @@ E = mc^2
         let mut classes = Vec::new();
         let mut packages = Vec::new();
         let mut sections = Vec::new();
-        let mut subsections = Vec::new();
         let mut labels = Vec::new();
         let mut refs = Vec::new();
         let mut cites = Vec::new();
@@ -612,7 +656,8 @@ E = mc^2
         labels_by_type(&root, "document_class", &mut classes);
         labels_by_type(&root, "package", &mut packages);
         labels_by_type(&root, "section", &mut sections);
-        labels_by_type(&root, "subsection", &mut subsections);
+        let mut levels = Vec::new();
+        labels_by_type(&root, "heading_level", &mut levels);
         labels_by_type(&root, "label", &mut labels);
         labels_by_type(&root, "reference", &mut refs);
         labels_by_type(&root, "citation", &mut cites);
@@ -624,7 +669,8 @@ E = mc^2
         assert!(packages.contains(&"graphicx".to_string()));
         assert!(packages.contains(&"hyperref".to_string()));
         assert!(sections.contains(&"Introduction".to_string()));
-        assert!(subsections.contains(&"Figure".to_string()));
+        assert!(sections.contains(&"Figure".to_string()));
+        assert_eq!(levels, vec!["section".to_string(), "subsection".to_string()]);
         assert!(labels.contains(&"sec:intro".to_string()));
         assert!(refs.contains(&"sec:method".to_string()));
         assert!(cites.contains(&"knuth1984".to_string()));
@@ -730,14 +776,16 @@ E = mc^2
         assert_eq!(
             flatten(old),
             vec![
-                entry("section", "Title", 0, 9),
+                entry("section", "Title", 0, 0),
+                entry("heading_level", "section", 0, 1),
                 entry("text", "safe", 0, 16)
             ]
         );
         assert_eq!(
             flatten(new),
             vec![
-                entry("section", "Title", 0, 9),
+                entry("section", "Title", 0, 0),
+                entry("heading_level", "section", 0, 1),
                 entry("text", "danger", 0, 16)
             ]
         );
@@ -812,14 +860,16 @@ E = mc^2
         assert_eq!(
             flatten("\\section*{Intro}\n"),
             vec![
-                entry("section", "Intro", 0, 10),
+                entry("section", "Intro", 0, 0),
+                entry("heading_level", "section", 0, 1),
                 entry("modifier", "*", 0, 8)
             ]
         );
         assert_eq!(
             flatten("\\section[Short]{Long, title}\n"),
             vec![
-                entry("section", "Long, title", 0, 16),
+                entry("section", "Long, title", 0, 0),
+                entry("heading_level", "section", 0, 1),
                 entry("option", "Short", 0, 9),
             ]
         );
@@ -861,7 +911,8 @@ E = mc^2
         assert_eq!(
             flatten("\\section{Résumé} Café\n"),
             vec![
-                entry("section", "Résumé", 0, 9),
+                entry("section", "Résumé", 0, 0),
+                entry("heading_level", "section", 0, 1),
                 entry("text", "Café", 0, 19),
             ]
         );
@@ -881,6 +932,48 @@ E = mc^2
             ]
         );
         assert_eq!(parse_latex("\\section{A}\n"), parse_latex("\\section{A}\n"));
+    }
+
+    // buchochelliq-labs/intentumdiff-latex-parser#8: a heading spans its whole command,
+    // and every sectioning level is the same entity with the level as a leaf child, so
+    // `\section{A}` -> `\subsection{A}` is one update located at the command name.
+    #[test]
+    fn sectioning_level_change_is_an_update_at_the_command() {
+        let heading = |src: &str| -> SemanticNode {
+            let root: SemanticNode = serde_json::from_str(&parse_latex(src)).unwrap();
+            root.children[0].clone()
+        };
+        let old = heading("\\section{A}\n");
+        let new = heading("\\subsection{A}\n");
+        // Same entity: same type, label and id, so the two sides match.
+        assert_eq!((old.node_type.as_str(), old.label.as_str()), ("section", "A"));
+        assert_eq!((new.node_type.as_str(), new.label.as_str()), ("section", "A"));
+        assert_eq!(old.id, new.id);
+        // The heading covers `\section{A}` / `\subsection{A}`, not only the title.
+        let span = |n: &SemanticNode| {
+            (n.position.start_line, n.position.start_col, n.position.end_line, n.position.end_col)
+        };
+        assert_eq!(span(&old), (0, 0, 0, 11));
+        assert_eq!(span(&new), (0, 0, 0, 14));
+        // The level is the only differing child, located at the command name.
+        assert_eq!(old.children.len(), 1);
+        assert_eq!(new.children.len(), 1);
+        let (old_level, new_level) = (&old.children[0], &new.children[0]);
+        assert_eq!((old_level.node_type.as_str(), old_level.label.as_str()), ("heading_level", "section"));
+        assert_eq!((new_level.node_type.as_str(), new_level.label.as_str()), ("heading_level", "subsection"));
+        assert_eq!(span(old_level), (0, 1, 0, 8));
+        assert_eq!(span(new_level), (0, 1, 0, 11));
+        assert_ne!(old.structural_hash, new.structural_hash);
+        // Every sectioning command is a heading with its own level.
+        for name in ["part", "chapter", "section", "subsection", "subsubsection", "paragraph"] {
+            let h = heading(&format!("\\{name}*[s]{{T}}\n"));
+            assert_eq!((h.node_type.as_str(), h.label.as_str()), ("section", "T"), "{name}");
+            assert_eq!(h.children[0].label, name);
+            assert_eq!(span(&h), (0, 0, 0, name.len() as u32 + 8), "{name}");
+        }
+        // A retitle at the same level keeps the level child unchanged.
+        let retitled = heading("\\section{B}\n");
+        assert_eq!(retitled.children[0].structural_hash, old_level.structural_hash);
     }
 
     // buchochelliq-labs/intentumdiff-latex-parser#6: whitespace (and one line
