@@ -588,6 +588,33 @@ export!(LatexParser);
 mod tests {
     use super::*;
 
+    fn compliance_process(source: &str) -> String {
+        LatexParser::process(source.to_string(), "latex".to_string(), String::new())
+    }
+
+    fn compliance_detect(filename: &str, content: &str) -> String {
+        LatexParser::detect_language(filename.to_string(), content.to_string())
+    }
+
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: compliance_process,
+        detect_fn: compliance_detect,
+        detect_cases: [
+            ("paper.tex", "", "latex"),
+            ("example.tex", "", "latex"),
+            ("example.ltx", "", "latex"),
+            ("notes.unrecognised-extension", "", ""),
+        ],
+        grammar_id: "latex",
+        language_ids: ["latex"],
+        samples: [
+            &LatexParser::example("latex".to_string()).old,
+            &LatexParser::example("latex".to_string()).new,
+        ],
+        exported_grammar_id: LatexParser::grammar_id,
+        exported_language_ids: LatexParser::language_ids,
+    }
+
     fn labels_by_type(node: &SemanticNode, node_type: &str, labels: &mut Vec<String>) {
         if node.node_type == node_type {
             labels.push(node.label.clone());
